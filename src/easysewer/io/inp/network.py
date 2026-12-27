@@ -5,6 +5,7 @@ bindings; positional syntax is delegated to the relevant domain codecs.
 """
 
 from dataclasses import fields, replace
+from functools import lru_cache
 
 from ...model._trusted import active as _trusted_active
 from ...model import network as n
@@ -63,13 +64,27 @@ class NetworkCodec:
         self.cross_sections = cross_sections or CrossSectionCodec()
 
     def decode(self, document, profile):
-        store = RecordStore(self.collections)
-        nodes, links = store.collection("swmm:nodes"), store.collection("swmm:links")
+        trusted = _trusted_active()
+        parse_section = self.cross_sections.parse
+        if trusted:
+            # The parameter loader already owns the destination RecordStore.
+            # Stage by canonical ID without a second graph and origin index.
+            nodes, links = {}, {}
+            vertices, polygons = {}, {}
+            # Repeated standard dimensions are common. The parsed values are
+            # immutable, and this bounded cache lives for one import only.
+            if type(self.cross_sections) is CrossSectionCodec:
+                parse_section = lru_cache(maxsize=256)(parse_section)
+        else:
+            store = RecordStore(self.collections)
+            nodes, links = store.collection("swmm:nodes"), store.collection("swmm:links")
         bindings, issues = [], []
         source_fields = FieldSources()
         lexical_errors = {item.span.line for item in checkpointed(document.report.errors) if item.span}
-        catchment_names = {canonical_key(line.values[0]) for line in checkpointed(document.records('SUBCATCHMENTS'))}
         storage_names = {canonical_key(line.values[0]) for line in checkpointed(document.records('STORAGE'))}
+        if storage_names:
+            storage_names.difference_update(canonical_key(line.values[0])
+                                            for line in checkpointed(document.records('SUBCATCHMENTS')))
 
         def address(line):
             if not line.values:
@@ -117,9 +132,11 @@ class NetworkCodec:
             if section == "JUNCTIONS":
                 if not 2 <= len(values) <= 6:
                     raise ValueError("Junction requires ID, elevation and up to four optional parameters")
-                record = n.Junction(id=values[0], elevation=finite_number(values[1]), **dict(zip(
-                    ("max_depth", "initial_depth", "surcharge_depth", "ponded_area"),
-                    (finite_number(value) for value in checkpointed(values[2:])))))
+                record = n.Junction(id=values[0], elevation=finite_number(values[1]),
+                                    max_depth=finite_number(values[2]) if len(values) > 2 else None,
+                                    initial_depth=finite_number(values[3]) if len(values) > 3 else None,
+                                    surcharge_depth=finite_number(values[4]) if len(values) > 4 else None,
+                                    ponded_area=finite_number(values[5]) if len(values) > 5 else None)
                 collection = nodes
             elif section == "OUTFALLS":
                 if len(values) < 3:
@@ -175,6 +192,11 @@ class NetworkCodec:
                                    initial_flow=finite_number(values[7]) if len(values) > 7 else None,
                                    maximum_flow=finite_number(values[8]) if len(values) > 8 else None)
                 collection = links
+            if trusted:
+                key = canonical_key(record.id)
+                collection[key] = record
+                bindings.append(SourceBinding(line=line.number, key=(section, key)))
+                return
             ValidationReport(diagnostics=tuple(validate_fields(record))).raise_for_errors()
             collection.add(record)
             bindings.append(SourceBinding(line=line.number, key=_row_key(section, record.id)))
@@ -211,14 +233,15 @@ class NetworkCodec:
                 raise ValueError("Empty relation record")
             collection = nodes if section in ("COORDINATES", "POLYGONS") else links
             try:
-                record = collection[values[0]]
+                identity = canonical_key(values[0]) if trusted else values[0]
+                record = collection[identity]
             except KeyError:
                 raise UnsupportedGeometry(f"Owner {values[0]!r} is absent or not yet structured") from None
-            key = _row_key(section, record.id)
+            key = (section, identity) if trusted else _row_key(section, record.id)
             if section == "XSECTIONS":
                 if not isinstance(record, (n.Conduit, n.Orifice, n.Weir)):
                     raise UnsupportedGeometry("Cross-sections are supported for conduits, orifices and weirs")
-                if not _trusted_active() and (record.section is not None):
+                if not trusted and record.section is not None:
                     raise ValueError("Duplicate cross-section")
                 if isinstance(record, (n.Orifice, n.Weir)):
                     section_value, ignored = parse_regulator_section(values[1:], self.cross_sections)
@@ -228,12 +251,12 @@ class NetworkCodec:
                             section=section, object_id=record.id, span=SourceSpan(source=document.source,
                                 line=line.number, column=1, end_column=len(line.content) + 1)))
                 else:
-                    section_value = self.cross_sections.parse(values[1:])
+                    section_value = parse_section(values[1:])
                 record = replace(record, section=section_value)
             elif section == "LOSSES":
                 if not isinstance(record, n.Conduit):
                     raise UnsupportedGeometry("Non-conduit LOSSES records remain source-owned")
-                if not _trusted_active() and (not 4 <= len(values) <= 6 or record.losses is not None):
+                if not trusted and (not 4 <= len(values) <= 6 or record.losses is not None):
                     raise ValueError("Invalid or duplicate conduit losses")
                 record = replace(record, losses=n.ConduitLosses(
                     entry=finite_number(values[1]), exit=finite_number(values[2]), average=finite_number(values[3]),
@@ -248,7 +271,14 @@ class NetworkCodec:
                         message='GUI ignores trailing coordinate fields; normalization removes them',
                         section=section, object_id=record.id,
                         span=SourceSpan(source=document.source, line=line.number, column=1, end_column=len(line.content)+1)))
-                if section == "COORDINATES":
+                if trusted and section in ("VERTICES", "POLYGONS"):
+                    if section == "POLYGONS" and not isinstance(record, n.Storage):
+                        raise UnsupportedGeometry('Only storage nodes can own node polygons')
+                    groups = polygons if section == "POLYGONS" else vertices
+                    points = groups.setdefault(identity, [])
+                    key = (section, identity, str(len(points)))
+                    points.append(point)
+                elif section == "COORDINATES":
                     if record.position is not None:
                         issues.append(Diagnostic(code='geometry.repeated_assignment', severity=Severity.INFO,
                             message='Later node coordinates take effect', section=section, object_id=record.id,
@@ -262,6 +292,10 @@ class NetworkCodec:
                 else:
                     key = _row_key(section, record.id, len(record.vertices))
                     record = replace(record, vertices=(*record.vertices, point))
+            if trusted:
+                collection[identity] = record
+                bindings.append(SourceBinding(line=line.number, key=key))
+                return
             ValidationReport(diagnostics=tuple(validate_fields(record))).raise_for_errors()
             collection.replace(record.id, record)
             bindings.append(SourceBinding(line=line.number, key=key))
@@ -299,12 +333,20 @@ class NetworkCodec:
             if line.kind == "data":
                 if line.section in {"XSECTIONS", "LOSSES", "COORDINATES", "VERTICES"}:
                     accept(line, related)
-                elif (line.section == 'POLYGONS' and canonical_key(line.values[0]) in storage_names
-                      and canonical_key(line.values[0]) not in catchment_names):
+                elif line.section == 'POLYGONS' and canonical_key(line.values[0]) in storage_names:
                     accept(line, related)
-        records = tuple(RecordEntry(collection=spec.key, value=value)
-                        for spec in checkpointed(self.collections) for value in checkpointed(store.collection(spec.key).values()))
-        original_records = {Ref(collection=r.collection, key=r.value.id).canonical: r.value for r in checkpointed(records)}
+        # Freeze each point sequence once, after all other relation fields
+        # have been applied, including those in interleaved section blocks.
+        if trusted:
+            for key, points in checkpointed(vertices.items()):
+                links[key] = replace(links[key], vertices=tuple(points))
+            for key, points in checkpointed(polygons.items()):
+                nodes[key] = replace(nodes[key], polygon=tuple(points))
+        records = tuple(RecordEntry(collection=name, value=value)
+                        for name, collection in (("swmm:nodes", nodes), ("swmm:links", links))
+                        for value in checkpointed(collection.values()))
+        original_records = {} if trusted else {
+            Ref(collection=r.collection, key=r.value.id).canonical: r.value for r in checkpointed(records)}
         return DecodedFeature(value=FeatureData(records=records, bindings=tuple(bindings),
                                                **source_fields.finish(original_records)),
                               claimed_lines=frozenset(item.line for item in checkpointed(bindings)),

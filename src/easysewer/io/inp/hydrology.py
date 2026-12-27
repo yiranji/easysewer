@@ -106,7 +106,9 @@ class HydrologyCodec:
         lexical = {issue.span.line for issue in checkpointed(document.report.errors) if issue.span}
         option_rows = OptionsCodec().decode(document, profile).value.records
         options = option_rows[0].value if option_rows else Options()
-        node_names = {canonical_key(line.values[0]) for line in checkpointed(document.lines) if line.kind == "data" and line.section in _NODE_SECTIONS}
+        trusted = _trusted_active()
+        if not trusted:
+            node_names = {canonical_key(line.values[0]) for line in checkpointed(document.lines) if line.kind == "data" and line.section in _NODE_SECTIONS}
         catchment_names = {canonical_key(line.values[0]) for line in checkpointed(document.records("SUBCATCHMENTS"))}
         storage_names = {canonical_key(line.values[0]) for line in checkpointed(document.records('STORAGE'))}
 
@@ -191,28 +193,36 @@ class HydrologyCodec:
                         tokens = line.values
                         _count(tokens, 8, 9)
                         outlet = canonical_key(tokens[2])
-                        if not _trusted_active() and (outlet in node_names and outlet in catchment_names):
+                        if not trusted and (outlet in node_names and outlet in catchment_names):
                             raise ValueError("Ambiguous outlet is both a node and subcatchment")
                         namespace = "swmm:subcatchments" if outlet in catchment_names else "swmm:nodes"
-                        row = h.Subcatchment(id=tokens[0], rain_gage=Ref(collection="swmm:raingages", key=tokens[1]),
-                            outlet=Ref(collection=namespace, key=tokens[2]), **dict(zip(("area", "impervious_percent", "width", "slope", "curb_length"),
-                                (finite_number(value) for value in checkpointed(tokens[3:8])))),
-                            snowpack=Ref(collection="swmm:snowpacks", key=tokens[8]) if len(tokens) == 9 else None)
-                        local_bindings.append(SourceBinding(line=line.number, key=_key("SUBCATCHMENTS", row.id)))
+                        # Assemble once. Replacing an immutable catchment on
+                        # each vertex would copy its entire polygon repeatedly.
+                        identity = tokens[0]
+                        rain_gage = Ref(collection="swmm:raingages", key=tokens[1])
+                        target = Ref(collection=namespace, key=tokens[2])
+                        area, impervious, width, slope, curb = map(finite_number, tokens[3:8])
+                        snowpack = Ref(collection="swmm:snowpacks", key=tokens[8]) if len(tokens) == 9 else None
+                        subareas = infiltration = None
+                        polygon = []
+                        local_bindings.append(SourceBinding(line=line.number, key=_key("SUBCATCHMENTS", identity)))
                         for line in checkpointed(lines):
                             tokens = line.values
                             if line.section == "SUBAREAS":
-                                if row.subareas is not None:
+                                if subareas is not None:
                                     issue(line, "hydrology.repeated_assignment", "Later subarea parameters take effect", Severity.INFO)
                                 _count(tokens, 7, 8)
-                                row = replace(row, subareas=h.Subareas(**dict(zip(("impervious_roughness", "pervious_roughness", "impervious_storage", "pervious_storage", "zero_storage_percent"),
-                                    (finite_number(value) for value in checkpointed(tokens[1:6])))), route_to=tokens[6].upper(),
-                                    routed_percent=finite_number(tokens[7]) if len(tokens) == 8 else None))
+                                subareas = h.Subareas(
+                                    impervious_roughness=finite_number(tokens[1]),
+                                    pervious_roughness=finite_number(tokens[2]),
+                                    impervious_storage=finite_number(tokens[3]),
+                                    pervious_storage=finite_number(tokens[4]),
+                                    zero_storage_percent=finite_number(tokens[5]), route_to=tokens[6].upper(),
+                                    routed_percent=finite_number(tokens[7]) if len(tokens) == 8 else None)
                             elif line.section == "INFILTRATION":
-                                if row.infiltration is not None:
+                                if infiltration is not None:
                                     issue(line, "hydrology.repeated_assignment", "Later infiltration parameters take effect", Severity.INFO)
                                 infiltration, ignored = parse_infiltration(tokens, options, profile)
-                                row = replace(row, infiltration=infiltration)
                                 if ignored:
                                     issue(line, "infiltration.ignored_parameter", "Native ignores the second curve-number parameter; normalization writes zero", Severity.WARNING)
                             elif line.section == "POLYGONS":
@@ -220,10 +230,14 @@ class HydrologyCodec:
                                     raise ValueError('Polygon vertex requires ID, X and Y')
                                 if len(tokens) > 3:
                                     issue(line, 'geometry.ignored_columns', 'GUI ignores trailing coordinate fields; normalization removes them', Severity.WARNING)
-                                row = replace(row, polygon=(*row.polygon, Point(x=finite_number(tokens[1]), y=finite_number(tokens[2]))))
+                                polygon.append(Point(x=finite_number(tokens[1]), y=finite_number(tokens[2])))
                             else:
                                 continue
-                            local_bindings.append(SourceBinding(line=line.number, key=_key(line.section, row.id, len(row.polygon)-1 if line.section == "POLYGONS" else None)))
+                            index = len(polygon) - 1 if line.section == "POLYGONS" else None
+                            local_bindings.append(SourceBinding(line=line.number, key=_key(line.section, identity, index)))
+                        row = h.Subcatchment(id=identity, rain_gage=rain_gage, outlet=target,
+                            area=area, impervious_percent=impervious, width=width, slope=slope, curb_length=curb,
+                            snowpack=snowpack, subareas=subareas, infiltration=infiltration, polygon=tuple(polygon))
                     elif collection == "snowpacks":
                         row = h.Snowpack(id=lines[0].values[0])
                         for line in checkpointed(lines):
@@ -257,15 +271,19 @@ class HydrologyCodec:
                                 issue(line, "climate.repeated_assignment", "Later local pattern assignment takes effect", Severity.INFO)
                             row = replace(row, **{field: Ref(collection="swmm:patterns", key=tokens[2])})
                             local_bindings.append(SourceBinding(line=line.number, key=_key("ADJUSTMENTS", row.subcatchment.key, field)))
-                    ValidationReport(diagnostics=tuple(validate_fields(row))).raise_for_errors()
-                    identity = row.subcatchment.key if type(row) is c.SubcatchmentAdjustments else row.id
-                    hydrology_sources(source_fields, Ref(collection=f'swmm:{collection}', key=identity), row, lines, options, profile)
+                    if not trusted:
+                        ValidationReport(diagnostics=tuple(validate_fields(row))).raise_for_errors()
+                        identity = row.subcatchment.key if type(row) is c.SubcatchmentAdjustments else row.id
+                        hydrology_sources(source_fields, Ref(collection=f'swmm:{collection}', key=identity), row, lines, options, profile)
                     records.append(RecordEntry(collection=f"swmm:{collection}", value=row))
                     bindings.extend(local_bindings)
                 except (ValueError, TypeError, OverflowError) as error:
                     issue(line, "hydrology.unsupported_input" if isinstance(error, _Unsupported) else "hydrology.invalid_input", str(error),
                           Severity.WARNING if isinstance(error, _Unsupported) else Severity.ERROR)
-        originals = {Ref(collection=r.collection, key=r.value.subcatchment.key if type(r.value) is c.SubcatchmentAdjustments else r.value.id).canonical: r.value for r in checkpointed(records)}
+        originals = {} if trusted else {
+            Ref(collection=r.collection, key=r.value.subcatchment.key
+                if type(r.value) is c.SubcatchmentAdjustments else r.value.id).canonical: r.value
+            for r in checkpointed(records)}
         return DecodedFeature(value=FeatureData(records=tuple(records), bindings=tuple(bindings), **source_fields.finish(originals)),
             claimed_lines=frozenset(item.line for item in checkpointed(bindings)), report=ValidationReport(diagnostics=tuple(issues)))
 

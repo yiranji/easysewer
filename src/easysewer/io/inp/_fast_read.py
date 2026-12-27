@@ -17,7 +17,10 @@ from ...validation import ValidationReport
 from ...validation._cooperative import checkpointed
 
 _HEADER = re.compile(r"^\s*\[\s*([^\[\]\r\n]+?)\s*\]\s*$")
-_LINES = re.compile(r"[^\r\n]*(?:\r\n|\r|\n|$)")
+_LINES = re.compile(r"[^\r\n]*(?:\r\n?|\n)|[^\r\n]+\Z")
+# Extra line breaks recognized by splitlines(), plus U+001F which
+# ASCII split() treats as whitespace. INP permits these inside values.
+_EXTRA_WHITESPACE = '\v\f\x1c\x1d\x1e\x1f\x85\u2028\u2029'
 _SPACE_TAB = re.compile(r"[ \t]+")
 _EMPTY_REPORT = ValidationReport()
 
@@ -38,11 +41,13 @@ class InputContext:
     passthrough: tuple[RawRecord, ...] = ()
 
 
-def _values(data):
+def _values(data, plain_whitespace=False):
     # SWMM ends the record at the first semicolon, including inside quotes.
-    # Common unquoted rows use a compiled separator. Only space/tab
-    # delimit tokens; quoted paths retain literal backslashes.
+    # Fast split is valid only when space/tab are the only delimiters.
+    # Non-ASCII rows may contain other Unicode whitespace inside a token.
     if '"' not in data:
+        if plain_whitespace and data.isascii():
+            return tuple(data.split())
         stripped = data.strip(' \t')
         return tuple(_SPACE_TAB.split(stripped)) if stripped else ()
     result = []
@@ -67,7 +72,7 @@ def _values(data):
 
 class _Line:
     __slots__ = ('number', 'content', 'newline', 'start', 'section', 'kind',
-                 'values', '_source', '_tokens')
+                 'values', '_source_or_tokens')
 
     def __init__(self, number, content, newline, start, section, kind, values, source):
         self.number = number
@@ -77,8 +82,8 @@ class _Line:
         self.section = section
         self.kind = kind
         self.values = values
-        self._source = source
-        self._tokens = None
+        # The source path is needed only until tokens carry their own spans.
+        self._source_or_tokens = source
 
     @property
     def raw(self):
@@ -97,12 +102,13 @@ class _Line:
     def tokens(self):
         # Compatibility only. Built-in source helpers are bypassed in the
         # trusted context, so ordinary parameter loading never needs this.
-        if self._tokens is None:
+        if not isinstance(self._source_or_tokens, tuple):
             from .lexer import tokenize
-            self._tokens = tokenize(self.content, offset=self.start,
-                                    line=self.number, source=self._source,
-                                    section=self.section)[0]
-        return self._tokens
+            self._source_or_tokens = tokenize(
+                self.content, offset=self.start, line=self.number,
+                source=self._source_or_tokens, section=self.section,
+            )[0]
+        return self._source_or_tokens
 
 
 class _Section:
@@ -122,35 +128,41 @@ class _Document:
 
     def __init__(self, text, encoding, source):
         self.text, self.encoding, self.source = text, encoding, source
-        lines, sections, records = [], [], {}
+        # Replace each raw string with its parsed line in the same list so
+        # the two complete sets of lines are never retained together.
+        plain_whitespace = not any(char in text for char in _EXTRA_WHITESPACE)
+        lines = text.splitlines(True) if plain_whitespace else _LINES.findall(text)
+        sections, records = [], {}
         current = None
         header, body = None, []
-        for match in checkpointed(_LINES.finditer(text)):
-            raw = match.group()
-            if not raw:
-                continue
-            content = raw.rstrip('\r\n')
-            newline = raw[len(content):]
-            data = content.split(';', 1)[0]
-            parsed_header = _HEADER.fullmatch(data)
+        start = 0
+        for index, raw in enumerate(checkpointed(lines)):
+            if raw.endswith('\r\n'):
+                content, newline = raw[:-2], '\r\n'
+            elif raw[-1] in '\r\n':
+                content, newline = raw[:-1], raw[-1]
+            else:
+                content, newline = raw, ''
+            data = content.partition(';')[0] if ';' in content else content
             values = ()
-            if parsed_header:
+            if '[' in data and (parsed_header := _HEADER.fullmatch(data)):
                 if header is not None:
                     sections.append(_Section(current, header, body))
                 current = parsed_header[1].strip().upper()
                 kind = 'header'
-            elif not content.strip(' \t'):
+            elif not (stripped := content.lstrip(' \t')):
                 kind = 'blank'
-            elif content.lstrip(' \t').startswith(';'):
+            elif stripped[0] == ';':
                 kind = 'comment'
             elif current == 'TITLE' and not content.lstrip().startswith('['):
                 kind = 'raw'
             else:
                 kind = 'data'
-                values = _values(data)
-            line = _Line(len(lines) + 1, content, newline, match.start(), current,
+                values = _values(data, plain_whitespace)
+            line = _Line(index + 1, content, newline, start, current,
                          kind, values, source)
-            lines.append(line)
+            lines[index] = line
+            start += len(raw)
             if kind == 'header':
                 header, body = line, []
             else:
@@ -190,10 +202,18 @@ def read_document_into(model, document):
     with trusted_scope():
         store = model._store
         claimed, outputs, available = set(), [], set()
+        sections = {section.name for section in document.sections}
         origin = RecordOrigin(kind='untracked')
         for descriptor, codec in checkpointed(model._schema.bindings):
             if (model.profile.key not in descriptor.profiles
                     or any(dependency not in available for dependency in descriptor.requires)):
+                continue
+            # Only built-in codecs enter this loader. Options supplies a
+            # default record even without a section. Other absent features
+            # still satisfy dependencies but have no records to decode.
+            available.add(descriptor.key)
+            if (descriptor == codec.descriptor and descriptor.key != 'swmm:options'
+                    and sections.isdisjoint(descriptor.sections)):
                 continue
             output = codec.decode(document, model.profile)
             # Conversion failures must not silently produce a partial model.
@@ -201,7 +221,6 @@ def read_document_into(model, document):
             if output.report.errors:
                 issue = output.report.errors[0]
                 raise ValueError(f'Unable to decode INP parameters: {issue.message}')
-            available.add(descriptor.key)
             claimed.update(output.claimed_lines)
             outputs.append((descriptor.key, output.value.bindings))
             for item in checkpointed(output.value.records):

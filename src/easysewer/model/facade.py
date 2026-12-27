@@ -12,7 +12,8 @@ class Model:
     def __init__(self, *, schema=None, profile=None):
         from ..io.inp.network import default_schema
         from ..schema import EPA_SWMM_5_2_4
-        self._schema = (schema if schema is not None else default_schema()).snapshot()
+        # default_schema() builds a fresh, private registry for each model.
+        self._schema = schema.snapshot() if schema is not None else default_schema()
         self._profile = profile or EPA_SWMM_5_2_4
         self._store = self._schema.new_store()
         self._source = None

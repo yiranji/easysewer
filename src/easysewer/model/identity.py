@@ -39,7 +39,7 @@ def canonical_key(value: RecordKey) -> RecordKey:
     if _trusted_active():
         if isinstance(value, tuple):
             return tuple(part.translate(_ASCII_UPPER) for part in value)
-        return value.translate(_ASCII_UPPER)
+        return value.upper() if value.isascii() else value.translate(_ASCII_UPPER)
     if isinstance(value, tuple):
         if not value or any(not isinstance(part, str) for part in value):
             raise ValueError("Composite keys require one or more string components")

@@ -5,6 +5,7 @@ from dataclasses import fields
 from datetime import datetime, time, timedelta
 from pathlib import Path, PureWindowsPath
 
+from ...model._trusted import active as _trusted_active
 from ...model.fields import validate_fields
 from ...model.identity import Ref, canonical_key
 from ...model.options import get_options
@@ -198,10 +199,13 @@ class ResourcesCodec:
                                 if len(tokens) < 3:
                                     raise ValueError("A series row requires at least one time-value pair")
                                 while index < len(tokens):
-                                    try:
-                                        day = _date(tokens[index])
-                                    except (ValueError, OverflowError):
-                                        day = None
+                                    token = tokens[index]
+                                    day = None
+                                    if "/" in token or "-" in token:
+                                        try:
+                                            day = _date(token)
+                                        except (ValueError, OverflowError):
+                                            pass
                                     if day is not None:
                                         last_date = day
                                         index += 1
@@ -217,9 +221,11 @@ class ResourcesCodec:
                     report = ValidationReport(diagnostics=tuple(validate_fields(record)))
                     report.raise_for_errors()
                     issues.extend(report.diagnostics)
-                    _resource_sources(source_fields, Ref(collection=namespace, key=name), record, lines)
+                    if not _trusted_active():
+                        _resource_sources(source_fields, Ref(collection=namespace, key=name), record, lines)
                     records.append(RecordEntry(collection=namespace, value=record))
-                    bindings.extend(SourceBinding(line=item.number, key=_key(section, name)) for item in checkpointed(lines))
+                    row_key = _key(section, name)
+                    bindings.extend(SourceBinding(line=item.number, key=row_key) for item in checkpointed(lines))
                 except (ValueError, TypeError, OverflowError) as error:
                     diagnostic(line, "resource.unsupported_variant" if isinstance(error, _Unsupported) else "resource.invalid_input",
                                str(error), Severity.WARNING if isinstance(error, _Unsupported) else Severity.ERROR)
