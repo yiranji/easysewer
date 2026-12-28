@@ -51,6 +51,83 @@ def _row_key(section, identity, index=None):
     return key if index is None else (*key, str(index))
 
 
+_NODE_SECTIONS = frozenset(("JUNCTIONS", "OUTFALLS", "STORAGE", "DIVIDERS"))
+
+
+def _junction(values, position=None):
+    if not 2 <= len(values) <= 6:
+        raise ValueError("Junction requires ID, elevation and up to four optional parameters")
+    return n.Junction(position=position, id=values[0], elevation=finite_number(values[1]),
+                      max_depth=finite_number(values[2]) if len(values) > 2 else None,
+                      initial_depth=finite_number(values[3]) if len(values) > 3 else None,
+                      surcharge_depth=finite_number(values[4]) if len(values) > 4 else None,
+                      ponded_area=finite_number(values[5]) if len(values) > 5 else None)
+
+
+def _conduit(values, section=None, losses=None, vertices=()):
+    if not 7 <= len(values) <= 9:
+        raise ValueError("Conduit requires seven fields and up to two optional flows")
+    return n.Conduit(section=section, losses=losses, vertices=vertices,
+                     id=values[0], inlet=Ref(collection="swmm:nodes", key=values[1]),
+                     outlet=Ref(collection="swmm:nodes", key=values[2]),
+                     length=finite_number(values[3]), roughness=finite_number(values[4]),
+                     inlet_offset=Offset.NODE_INVERT if values[5] == "*" else finite_number(values[5]),
+                     outlet_offset=Offset.NODE_INVERT if values[6] == "*" else finite_number(values[6]),
+                     initial_flow=finite_number(values[7]) if len(values) > 7 else None,
+                     maximum_flow=finite_number(values[8]) if len(values) > 8 else None)
+
+
+def _outfall(values):
+    if len(values) < 3:
+        raise ValueError("Outfall requires ID, elevation and boundary type")
+    kind = values[2].upper()
+    index = 3
+    if kind == "FREE":
+        boundary = n.FreeBoundary()
+    elif kind == "NORMAL":
+        boundary = n.NormalBoundary()
+    elif kind in ("FIXED", "TIDAL", "TIMESERIES"):
+        if len(values) < 4:
+            raise ValueError(f"Missing {kind} boundary parameter")
+        index = 4
+        boundary = (n.FixedBoundary(stage=finite_number(values[3])) if kind == "FIXED" else
+                    n.TidalBoundary(curve=Ref(collection="swmm:curves", key=values[3])) if kind == "TIDAL" else
+                    n.SeriesBoundary(series=Ref(collection="swmm:timeseries", key=values[3])))
+    else:
+        raise UnsupportedGeometry(f"Unsupported outfall boundary: {kind}")
+    if len(values) > index + 2:
+        raise ValueError("Extra outfall fields")
+    return n.Outfall(id=values[0], elevation=finite_number(values[1]), boundary=boundary,
+                     gated=_boolean(values[index]) if len(values) > index else None,
+                     route_to=Ref(collection="swmm:subcatchments", key=values[index + 1])
+                     if len(values) > index + 1 else None)
+
+
+def _other_entity(section, values):
+    if section == "OUTFALLS":
+        return _outfall(values), ()
+    if section == "STORAGE":
+        return parse_storage(values)
+    if section == "DIVIDERS":
+        return parse_divider(values), ()
+    return parse_regulator(section, values)
+
+
+def _losses(values):
+    if len(values) < 4:
+        raise ValueError("Conduit losses require ID, entry, exit and average")
+    return n.ConduitLosses(
+        entry=finite_number(values[1]), exit=finite_number(values[2]), average=finite_number(values[3]),
+        flap_gate=_boolean(values[4]) if len(values) > 4 else None,
+        seepage=finite_number(values[5]) if len(values) > 5 else None)
+
+
+def _point(values):
+    if len(values) < 3:
+        raise ValueError("Coordinate record requires ID, X and Y")
+    return Point(x=finite_number(values[1]), y=finite_number(values[2]))
+
+
 class NetworkCodec:
     descriptor = FeatureDescriptor(key="swmm:network", sections=frozenset({
         "JUNCTIONS", "OUTFALLS", "STORAGE", "DIVIDERS", "CONDUITS", "PUMPS", "ORIFICES", "WEIRS", "OUTLETS",
@@ -129,69 +206,18 @@ class NetworkCodec:
         def entity(line):
             values = line.values
             section = line.section
+            collection = nodes if section in _NODE_SECTIONS else links
             if section == "JUNCTIONS":
-                if not 2 <= len(values) <= 6:
-                    raise ValueError("Junction requires ID, elevation and up to four optional parameters")
-                record = n.Junction(id=values[0], elevation=finite_number(values[1]),
-                                    max_depth=finite_number(values[2]) if len(values) > 2 else None,
-                                    initial_depth=finite_number(values[3]) if len(values) > 3 else None,
-                                    surcharge_depth=finite_number(values[4]) if len(values) > 4 else None,
-                                    ponded_area=finite_number(values[5]) if len(values) > 5 else None)
-                collection = nodes
-            elif section == "OUTFALLS":
-                if len(values) < 3:
-                    raise ValueError("Outfall requires ID, elevation and boundary type")
-                kind = values[2].upper()
-                index = 3
-                if kind == "FREE":
-                    boundary = n.FreeBoundary()
-                elif kind == "NORMAL":
-                    boundary = n.NormalBoundary()
-                elif kind in ("FIXED", "TIDAL", "TIMESERIES"):
-                    if len(values) < 4:
-                        raise ValueError(f"Missing {kind} boundary parameter")
-                    index = 4
-                    boundary = (n.FixedBoundary(stage=finite_number(values[3])) if kind == "FIXED" else
-                                n.TidalBoundary(curve=Ref(collection="swmm:curves", key=values[3])) if kind == "TIDAL" else
-                                n.SeriesBoundary(series=Ref(collection="swmm:timeseries", key=values[3])))
-                else:
-                    raise UnsupportedGeometry(f"Unsupported outfall boundary: {kind}")
-                if len(values) > index + 2:
-                    raise ValueError("Extra outfall fields")
-                record = n.Outfall(id=values[0], elevation=finite_number(values[1]), boundary=boundary,
-                                   gated=_boolean(values[index]) if len(values) > index else None,
-                                   route_to=Ref(collection="swmm:subcatchments", key=values[index + 1])
-                                   if len(values) > index + 1 else None)
-                collection = nodes
-            elif section == "STORAGE":
-                record, ignored = parse_storage(values)
+                record = _junction(values)
+            elif section == "CONDUITS":
+                record = _conduit(values)
+            else:
+                record, ignored = _other_entity(section, values)
                 for code, message in checkpointed(ignored):
                     issues.append(Diagnostic(code=code, message=message,
                                              severity=Severity.WARNING, section=section, object_id=record.id,
                                              span=SourceSpan(source=document.source, line=line.number, column=1,
                                                              end_column=len(line.content) + 1)))
-                collection = nodes
-            elif section == "DIVIDERS":
-                record = parse_divider(values)
-                collection = nodes
-            elif section in ("PUMPS", "ORIFICES", "WEIRS", "OUTLETS"):
-                record, ignored = parse_regulator(section, values)
-                for code, message in checkpointed(ignored):
-                    issues.append(Diagnostic(code=code, message=message, severity=Severity.WARNING,
-                        section=section, object_id=record.id, span=SourceSpan(source=document.source,
-                            line=line.number, column=1, end_column=len(line.content) + 1)))
-                collection = links
-            else:
-                if not 7 <= len(values) <= 9:
-                    raise ValueError("Conduit requires seven fields and up to two optional flows")
-                record = n.Conduit(id=values[0], inlet=Ref(collection="swmm:nodes", key=values[1]),
-                                   outlet=Ref(collection="swmm:nodes", key=values[2]),
-                                   length=finite_number(values[3]), roughness=finite_number(values[4]),
-                                   inlet_offset=Offset.NODE_INVERT if values[5] == "*" else finite_number(values[5]),
-                                   outlet_offset=Offset.NODE_INVERT if values[6] == "*" else finite_number(values[6]),
-                                   initial_flow=finite_number(values[7]) if len(values) > 7 else None,
-                                   maximum_flow=finite_number(values[8]) if len(values) > 8 else None)
-                collection = links
             if trusted:
                 key = canonical_key(record.id)
                 collection[key] = record
@@ -258,14 +284,9 @@ class NetworkCodec:
                     raise UnsupportedGeometry("Non-conduit LOSSES records remain source-owned")
                 if not trusted and (not 4 <= len(values) <= 6 or record.losses is not None):
                     raise ValueError("Invalid or duplicate conduit losses")
-                record = replace(record, losses=n.ConduitLosses(
-                    entry=finite_number(values[1]), exit=finite_number(values[2]), average=finite_number(values[3]),
-                    flap_gate=_boolean(values[4]) if len(values) > 4 else None,
-                    seepage=finite_number(values[5]) if len(values) > 5 else None))
+                record = replace(record, losses=_losses(values))
             else:
-                if len(values) < 3:
-                    raise ValueError("Coordinate record requires ID, X and Y")
-                point = Point(x=finite_number(values[1]), y=finite_number(values[2]))
+                point = _point(values)
                 if len(values) > 3:
                     issues.append(Diagnostic(code='geometry.ignored_columns', severity=Severity.WARNING,
                         message='GUI ignores trailing coordinate fields; normalization removes them',

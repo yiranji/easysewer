@@ -15,11 +15,42 @@ class Model:
         # default_schema() builds a fresh, private registry for each model.
         self._schema = schema.snapshot() if schema is not None else default_schema()
         self._profile = profile or EPA_SWMM_5_2_4
-        self._store = self._schema.new_store()
+        self._lazy_inp = None
+        self._record_store = self._schema.new_store()
         self._source = None
         self._json_source = None
         self._input_context = None
         self._trusted_input = False
+
+    @property
+    def is_materialized(self):
+        """Whether the complete model is available for graph operations."""
+        return self._lazy_inp is None
+
+    def materialize(self):
+        """Finish a lazy import from its original snapshot. Return this model."""
+        lazy = self._lazy_inp
+        if lazy is not None:
+            # Publish only after conversion succeeds, including on cancellation.
+            store, context = lazy.load()
+            # A cooperative checkpoint may have completed and edited the model.
+            if self._lazy_inp is not lazy:
+                return self
+            self._record_store = store
+            self._input_context = context
+            self._lazy_inp = None
+        return self
+
+    @property
+    def _store(self):
+        # All graph consumers (including extension points) need a complete store.
+        if self._lazy_inp is not None:
+            self.materialize()
+        return self._record_store
+
+    @_store.setter
+    def _store(self, store):
+        self._record_store = store
 
     @property
     def profile(self):
@@ -32,6 +63,13 @@ class Model:
     @property
     def links(self):
         return self.collection("swmm:links")
+
+    def conduit_lengths(self):
+        """Return conduit lengths in model order, without constructing lazy links."""
+        if self._lazy_inp is not None:
+            return self._lazy_inp.conduit_lengths()
+        from .network import Conduit
+        return tuple(link.length for link in self.links.values() if isinstance(link, Conduit))
 
     @property
     def curves(self):
@@ -132,7 +170,7 @@ class Model:
     @property
     def report(self):
         from .report import get_report
-        return get_report(self._store)
+        return get_report(self)
 
     @property
     def effective_report(self):
@@ -230,7 +268,7 @@ class Model:
     @property
     def climate(self):
         from .climate import get_climate
-        return get_climate(self._store)
+        return get_climate(self)
 
     @property
     def raingages(self):
@@ -259,7 +297,7 @@ class Model:
     @property
     def options(self):
         from .options import get_options
-        return get_options(self._store)
+        return get_options(self)
 
     @property
     def units(self):
@@ -344,7 +382,11 @@ class Model:
 
     def collection(self, key):
         from .store import RecordCollection
-        return RecordCollection(self._store, self._store._specs[key], _diagnostics=self._resolve_diagnostics)
+        spec = self._record_store._specs[key]
+        if self._lazy_inp is not None:
+            from ..io.inp._lazy import LazyCollection
+            return LazyCollection(self, spec)
+        return RecordCollection(self._record_store, spec, _diagnostics=self._resolve_diagnostics)
 
     def _resolve_diagnostics(self, report, *, candidates=()):
         from .diagnostics import DiagnosticResolver
@@ -418,15 +460,27 @@ class Model:
         return result
 
     @classmethod
-    def from_inp(cls, path, *, encoding=None, schema=None, profile=None, strict=False):
+    def from_inp(cls, path, *, encoding=None, schema=None, profile=None, strict=False, lazy=False):
         """Read trusted parameters by default, or retain/check source with strict=True.
 
         Custom codecs retain the document-based import protocol unless their
         schema consists entirely of the built-in codec classes. Explicit
         from_document imports also retain the source-oriented editing API.
+        With lazy=True, snapshot the text now and convert on first access.
+        Edits, validation and export require the complete model.
         """
         from ..io.inp import InpDocument
         from ..io.inp.network import default_schema
+        if lazy:
+            from ..schema import EPA_SWMM_5_2_4
+            from ..io.inp._lazy import LazyInput
+            if strict or schema is not None or (profile is not None and profile != EPA_SWMM_5_2_4):
+                raise ValueError("lazy=True requires strict=False and the default schema and profile")
+            result = cls(profile=profile)
+            result._lazy_inp = LazyInput(path, encoding, result._schema, result.profile)
+            result._input_context = result._lazy_inp.context
+            result._trusted_input = True
+            return result
         if schema is not None:
             builtin_types = {type(codec) for _, codec in default_schema().bindings}
             custom_codecs = any(type(codec) not in builtin_types for _, codec in schema.bindings)
@@ -462,6 +516,7 @@ class Model:
     def to_json_document(self, *, checkpoint=None):
         from ..io.json.model import write_model
         with checkpoint_scope(checkpoint):
+            self.materialize()
             return write_model(self)
 
     def to_json(self, path):
@@ -522,6 +577,7 @@ class Model:
 
     def to_document(self, *, normalize=False, checkpoint=None, strict=False):
         with checkpoint_scope(checkpoint):
+            self.materialize()
             from ..io.inp.semantic import render_new
             if self._json_source:
                 self._json_source.require_inp()
@@ -539,6 +595,7 @@ class Model:
 
     def to_inp(self, path, *, encoding=None, path_policy="relative", normalize=False, strict=False):
         from .transforms import rebase_files
+        self.materialize()
         path = Path(path).resolve()
         if self._json_source:
             self._json_source.require_inp()

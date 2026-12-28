@@ -237,7 +237,7 @@ class QualificationSelectionTests(unittest.TestCase):
         expected = ['test_public_api_v2', 'test_edit_workflow_v2', 'test_scenario_v2',
                     'test_project_v2', 'test_json_v2', 'test_runner_v2', 'test_output_v2', 'test_report_v2',
                     'test_fast_inp', 'test_trusted_inp_scope', 'test_fast_inp_context',
-                    'test_fast_inp_lexing', 'test_fast_inp_network']
+                    'test_fast_inp_lexing', 'test_fast_inp_network', 'test_lazy_inp']
         for platform in ('linux', 'win32'):
             with self.subTest(platform=platform):
                 self.assertEqual(qualify.default_test_names(pure=True, platform=platform), expected)

@@ -186,26 +186,44 @@ class _Document:
         return self.text.encode(self.encoding)
 
 
-def read_into(model, path, *, encoding=None):
+def _read_text(path, encoding):
     path = Path(path).resolve()
     raw = path.read_bytes()
     name = encoding or ('utf-8-sig' if raw.startswith(codecs.BOM_UTF8) else 'utf-8')
     name = codecs.lookup(name).name
     if name == 'utf-8' and raw.startswith(codecs.BOM_UTF8):
         name = 'utf-8-sig'
-    document = _Document(raw.decode(name), name, str(path))
-    return read_document_into(model, document)
+    return raw.decode(name), name, str(path)
+
+
+def read_into(model, path, *, encoding=None):
+    return read_document_into(model, _Document(*_read_text(path, encoding)))
+
+
+def _decode(codec, document, profile):
+    output = codec.decode(document, profile)
+    # Unsupported syntax stays unclaimed, conversion failures must propagate.
+    if output.report.errors:
+        issue = output.report.errors[0]
+        raise ValueError(f'Unable to decode INP parameters: {issue.message}')
+    return output
 
 
 def read_document_into(model, document):
     """Decode known parameters and retain only unclaimed parameter rows."""
+    model._input_context = _load(model._store, model._schema, model.profile, document)
+    model._source = None
+    model._json_source = None
+    return model
+
+
+def _load(store, schema, profile, document):
     with trusted_scope():
-        store = model._store
         claimed, outputs, available = set(), [], set()
         sections = {section.name for section in document.sections}
         origin = RecordOrigin(kind='untracked')
-        for descriptor, codec in checkpointed(model._schema.bindings):
-            if (model.profile.key not in descriptor.profiles
+        for descriptor, codec in checkpointed(schema.bindings):
+            if (profile.key not in descriptor.profiles
                     or any(dependency not in available for dependency in descriptor.requires)):
                 continue
             # Only built-in codecs enter this loader. Options supplies a
@@ -215,12 +233,7 @@ def read_document_into(model, document):
             if (descriptor == codec.descriptor and descriptor.key != 'swmm:options'
                     and sections.isdisjoint(descriptor.sections)):
                 continue
-            output = codec.decode(document, model.profile)
-            # Conversion failures must not silently produce a partial model.
-            # Unsupported but otherwise valid syntax stays unclaimed below.
-            if output.report.errors:
-                issue = output.report.errors[0]
-                raise ValueError(f'Unable to decode INP parameters: {issue.message}')
+            output = _decode(codec, document, profile)
             claimed.update(output.claimed_lines)
             outputs.append((descriptor.key, output.value.bindings))
             for item in checkpointed(output.value.records):
@@ -257,7 +270,4 @@ def read_document_into(model, document):
             OpaqueConstraint(description=f"Unparsed [{row.section}] at line {row.order}")
             for row in passthrough if row.section != "TITLE"
         )
-        model._input_context = InputContext(document.source, document.encoding, passthrough)
-        model._source = None
-        model._json_source = None
-        return model
+        return InputContext(document.source, document.encoding, passthrough)
