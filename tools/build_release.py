@@ -93,6 +93,15 @@ def main():
                                '--disable-pip-version-check', '--target', str(installed), str(wheel)], output)
         for name, digest in members.items():
             assert sha(installed / name) == digest, name
+        if kind == 'pure':
+            # File hashes cannot detect omissions from the allowlist itself.
+            # Exercise eager and lazy INP reads from the installed wheel with
+            # the sdist's tests, isolated from the checkout and site-packages.
+            run('smoke-pure-inp', [
+                args.python, '-I', '-S', '-B', str(rebuilt / 'tools/qualify_release.py'),
+                '--package', str(installed), '--pure', '--output', str(output / 'smoke-pure-inp'),
+                '--tests', 'test_lazy_inp',
+            ], output)
         packages[kind] = dict(wheel=str(wheel), sha256=sha(wheel), installed=str(installed), members=members)
     for name, digest in inputs.items():
         assert sha(root / name) == digest, 'Source changed during build: ' + name
