@@ -1,6 +1,6 @@
 """Ordered typed collections and transactional reference-aware graph changes."""
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, ValuesView
 from contextlib import contextmanager
 from dataclasses import dataclass, is_dataclass, replace
 from typing import Callable, Generic, Iterable, TypeVar
@@ -15,6 +15,7 @@ from .provenance import RecordOrigin
 from ..validation._cooperative import _active, checkpointed
 
 T = TypeVar("T")
+_UNTRACKED = RecordOrigin(kind="untracked")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -54,6 +55,24 @@ class RecordConflictError(ValueError):
     pass
 
 
+class _RecordValues(ValuesView):
+    """Snapshot the traversal order, retaining live lookup after edits."""
+
+    def __iter__(self):
+        collection = self._mapping
+        if (type(collection) is not RecordCollection or _active.get() is not None
+                or collection.spec.identity_field != 'id'):
+            yield from super().__iter__()
+            return
+        store, namespace = collection._store, collection.spec.key
+        # These are already canonical keys. Refresh the dictionary per step
+        # because transactions and reordering can replace it during iteration.
+        for key in tuple(store._records[namespace]):
+            if not isinstance(key, str) or not key or '\x00' in key:
+                canonical_key(key)  # Keep invalid trusted IDs subject to the normal lookup checks.
+            yield store._records[namespace][key]
+
+
 class RecordCollection(Mapping[RecordKey, T], Generic[T]):
     """A live mapping view. Iteration yields original keys, never engine indexes."""
 
@@ -86,6 +105,9 @@ class RecordCollection(Mapping[RecordKey, T], Generic[T]):
 
     def __len__(self):
         return len(self._store._records[self.spec.key])
+
+    def values(self):
+        return _RecordValues(self)
 
     def add(self, record: T) -> None:
         with self._mutation(record):
@@ -133,6 +155,8 @@ class RecordStore:
     def __init__(self, specs: Iterable[CollectionSpec] = (), *, opaque: Iterable[OpaqueConstraint] = (), guards=()):
         self._specs: dict[str, CollectionSpec] = {}
         self._records: dict[str, dict[RecordKey, object]] = {}
+        # Store only explicit source associations and newly created records.
+        # Trusted imports have no per-record history to retain.
         self._origins: dict[Ref, RecordOrigin] = {}
         self._opaque = tuple(opaque)
         self._guards = tuple(guards)
@@ -214,7 +238,7 @@ class RecordStore:
     def _origin(self, ref: Ref) -> RecordOrigin:
         if not self.contains(ref):
             raise KeyError(ref.key)
-        return self._origins[ref.canonical]
+        return self._origins.get(ref.canonical, _UNTRACKED) if self._origins else _UNTRACKED
 
     def _set_origin(self, ref: Ref, origin: RecordOrigin) -> None:
         if not self.contains(ref):
@@ -223,7 +247,10 @@ class RecordStore:
             raise TypeError('Expected RecordOrigin')
         if origin.original is not None and origin.original.collection != ref.collection:
             raise ValueError('Source lineage cannot change collection')
-        self._origins[ref.canonical] = origin
+        if origin.kind == "untracked":
+            self._origins.pop(ref.canonical, None)
+        else:
+            self._origins[ref.canonical] = origin
 
     def _validate_change(self, spec, before, after):
         if spec.validate_change is not None:
@@ -344,7 +371,10 @@ class RecordStore:
                 if next_key in updated:
                     raise RecordConflictError(f"Rename creates duplicate relation key in {namespace}: {next_key}")
                 updated[next_key] = record
-                origins[Ref(collection=namespace, key=next_key)] = self._origins[Ref(collection=namespace, key=key)]
+                if self._origins:
+                    origin = self._origins.get(Ref(collection=namespace, key=key))
+                    if origin is not None:
+                        origins[Ref(collection=namespace, key=next_key)] = origin
             candidate[namespace] = updated
         self._records = candidate
         self._origins = origins

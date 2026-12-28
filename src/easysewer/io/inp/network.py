@@ -5,6 +5,7 @@ bindings; positional syntax is delegated to the relevant domain codecs.
 """
 
 from dataclasses import fields, replace
+from functools import lru_cache
 
 from ...model._trusted import active as _trusted_active
 from ...model import network as n
@@ -50,6 +51,83 @@ def _row_key(section, identity, index=None):
     return key if index is None else (*key, str(index))
 
 
+_NODE_SECTIONS = frozenset(("JUNCTIONS", "OUTFALLS", "STORAGE", "DIVIDERS"))
+
+
+def _junction(values, position=None):
+    if not 2 <= len(values) <= 6:
+        raise ValueError("Junction requires ID, elevation and up to four optional parameters")
+    return n.Junction(position=position, id=values[0], elevation=finite_number(values[1]),
+                      max_depth=finite_number(values[2]) if len(values) > 2 else None,
+                      initial_depth=finite_number(values[3]) if len(values) > 3 else None,
+                      surcharge_depth=finite_number(values[4]) if len(values) > 4 else None,
+                      ponded_area=finite_number(values[5]) if len(values) > 5 else None)
+
+
+def _conduit(values, section=None, losses=None, vertices=()):
+    if not 7 <= len(values) <= 9:
+        raise ValueError("Conduit requires seven fields and up to two optional flows")
+    return n.Conduit(section=section, losses=losses, vertices=vertices,
+                     id=values[0], inlet=Ref(collection="swmm:nodes", key=values[1]),
+                     outlet=Ref(collection="swmm:nodes", key=values[2]),
+                     length=finite_number(values[3]), roughness=finite_number(values[4]),
+                     inlet_offset=Offset.NODE_INVERT if values[5] == "*" else finite_number(values[5]),
+                     outlet_offset=Offset.NODE_INVERT if values[6] == "*" else finite_number(values[6]),
+                     initial_flow=finite_number(values[7]) if len(values) > 7 else None,
+                     maximum_flow=finite_number(values[8]) if len(values) > 8 else None)
+
+
+def _outfall(values):
+    if len(values) < 3:
+        raise ValueError("Outfall requires ID, elevation and boundary type")
+    kind = values[2].upper()
+    index = 3
+    if kind == "FREE":
+        boundary = n.FreeBoundary()
+    elif kind == "NORMAL":
+        boundary = n.NormalBoundary()
+    elif kind in ("FIXED", "TIDAL", "TIMESERIES"):
+        if len(values) < 4:
+            raise ValueError(f"Missing {kind} boundary parameter")
+        index = 4
+        boundary = (n.FixedBoundary(stage=finite_number(values[3])) if kind == "FIXED" else
+                    n.TidalBoundary(curve=Ref(collection="swmm:curves", key=values[3])) if kind == "TIDAL" else
+                    n.SeriesBoundary(series=Ref(collection="swmm:timeseries", key=values[3])))
+    else:
+        raise UnsupportedGeometry(f"Unsupported outfall boundary: {kind}")
+    if len(values) > index + 2:
+        raise ValueError("Extra outfall fields")
+    return n.Outfall(id=values[0], elevation=finite_number(values[1]), boundary=boundary,
+                     gated=_boolean(values[index]) if len(values) > index else None,
+                     route_to=Ref(collection="swmm:subcatchments", key=values[index + 1])
+                     if len(values) > index + 1 else None)
+
+
+def _other_entity(section, values):
+    if section == "OUTFALLS":
+        return _outfall(values), ()
+    if section == "STORAGE":
+        return parse_storage(values)
+    if section == "DIVIDERS":
+        return parse_divider(values), ()
+    return parse_regulator(section, values)
+
+
+def _losses(values):
+    if len(values) < 4:
+        raise ValueError("Conduit losses require ID, entry, exit and average")
+    return n.ConduitLosses(
+        entry=finite_number(values[1]), exit=finite_number(values[2]), average=finite_number(values[3]),
+        flap_gate=_boolean(values[4]) if len(values) > 4 else None,
+        seepage=finite_number(values[5]) if len(values) > 5 else None)
+
+
+def _point(values):
+    if len(values) < 3:
+        raise ValueError("Coordinate record requires ID, X and Y")
+    return Point(x=finite_number(values[1]), y=finite_number(values[2]))
+
+
 class NetworkCodec:
     descriptor = FeatureDescriptor(key="swmm:network", sections=frozenset({
         "JUNCTIONS", "OUTFALLS", "STORAGE", "DIVIDERS", "CONDUITS", "PUMPS", "ORIFICES", "WEIRS", "OUTLETS",
@@ -63,13 +141,27 @@ class NetworkCodec:
         self.cross_sections = cross_sections or CrossSectionCodec()
 
     def decode(self, document, profile):
-        store = RecordStore(self.collections)
-        nodes, links = store.collection("swmm:nodes"), store.collection("swmm:links")
+        trusted = _trusted_active()
+        parse_section = self.cross_sections.parse
+        if trusted:
+            # The parameter loader already owns the destination RecordStore.
+            # Stage by canonical ID without a second graph and origin index.
+            nodes, links = {}, {}
+            vertices, polygons = {}, {}
+            # Repeated standard dimensions are common. The parsed values are
+            # immutable, and this bounded cache lives for one import only.
+            if type(self.cross_sections) is CrossSectionCodec:
+                parse_section = lru_cache(maxsize=256)(parse_section)
+        else:
+            store = RecordStore(self.collections)
+            nodes, links = store.collection("swmm:nodes"), store.collection("swmm:links")
         bindings, issues = [], []
         source_fields = FieldSources()
         lexical_errors = {item.span.line for item in checkpointed(document.report.errors) if item.span}
-        catchment_names = {canonical_key(line.values[0]) for line in checkpointed(document.records('SUBCATCHMENTS'))}
         storage_names = {canonical_key(line.values[0]) for line in checkpointed(document.records('STORAGE'))}
+        if storage_names:
+            storage_names.difference_update(canonical_key(line.values[0])
+                                            for line in checkpointed(document.records('SUBCATCHMENTS')))
 
         def address(line):
             if not line.values:
@@ -114,67 +206,23 @@ class NetworkCodec:
         def entity(line):
             values = line.values
             section = line.section
+            collection = nodes if section in _NODE_SECTIONS else links
             if section == "JUNCTIONS":
-                if not 2 <= len(values) <= 6:
-                    raise ValueError("Junction requires ID, elevation and up to four optional parameters")
-                record = n.Junction(id=values[0], elevation=finite_number(values[1]), **dict(zip(
-                    ("max_depth", "initial_depth", "surcharge_depth", "ponded_area"),
-                    (finite_number(value) for value in checkpointed(values[2:])))))
-                collection = nodes
-            elif section == "OUTFALLS":
-                if len(values) < 3:
-                    raise ValueError("Outfall requires ID, elevation and boundary type")
-                kind = values[2].upper()
-                index = 3
-                if kind == "FREE":
-                    boundary = n.FreeBoundary()
-                elif kind == "NORMAL":
-                    boundary = n.NormalBoundary()
-                elif kind in ("FIXED", "TIDAL", "TIMESERIES"):
-                    if len(values) < 4:
-                        raise ValueError(f"Missing {kind} boundary parameter")
-                    index = 4
-                    boundary = (n.FixedBoundary(stage=finite_number(values[3])) if kind == "FIXED" else
-                                n.TidalBoundary(curve=Ref(collection="swmm:curves", key=values[3])) if kind == "TIDAL" else
-                                n.SeriesBoundary(series=Ref(collection="swmm:timeseries", key=values[3])))
-                else:
-                    raise UnsupportedGeometry(f"Unsupported outfall boundary: {kind}")
-                if len(values) > index + 2:
-                    raise ValueError("Extra outfall fields")
-                record = n.Outfall(id=values[0], elevation=finite_number(values[1]), boundary=boundary,
-                                   gated=_boolean(values[index]) if len(values) > index else None,
-                                   route_to=Ref(collection="swmm:subcatchments", key=values[index + 1])
-                                   if len(values) > index + 1 else None)
-                collection = nodes
-            elif section == "STORAGE":
-                record, ignored = parse_storage(values)
+                record = _junction(values)
+            elif section == "CONDUITS":
+                record = _conduit(values)
+            else:
+                record, ignored = _other_entity(section, values)
                 for code, message in checkpointed(ignored):
                     issues.append(Diagnostic(code=code, message=message,
                                              severity=Severity.WARNING, section=section, object_id=record.id,
                                              span=SourceSpan(source=document.source, line=line.number, column=1,
                                                              end_column=len(line.content) + 1)))
-                collection = nodes
-            elif section == "DIVIDERS":
-                record = parse_divider(values)
-                collection = nodes
-            elif section in ("PUMPS", "ORIFICES", "WEIRS", "OUTLETS"):
-                record, ignored = parse_regulator(section, values)
-                for code, message in checkpointed(ignored):
-                    issues.append(Diagnostic(code=code, message=message, severity=Severity.WARNING,
-                        section=section, object_id=record.id, span=SourceSpan(source=document.source,
-                            line=line.number, column=1, end_column=len(line.content) + 1)))
-                collection = links
-            else:
-                if not 7 <= len(values) <= 9:
-                    raise ValueError("Conduit requires seven fields and up to two optional flows")
-                record = n.Conduit(id=values[0], inlet=Ref(collection="swmm:nodes", key=values[1]),
-                                   outlet=Ref(collection="swmm:nodes", key=values[2]),
-                                   length=finite_number(values[3]), roughness=finite_number(values[4]),
-                                   inlet_offset=Offset.NODE_INVERT if values[5] == "*" else finite_number(values[5]),
-                                   outlet_offset=Offset.NODE_INVERT if values[6] == "*" else finite_number(values[6]),
-                                   initial_flow=finite_number(values[7]) if len(values) > 7 else None,
-                                   maximum_flow=finite_number(values[8]) if len(values) > 8 else None)
-                collection = links
+            if trusted:
+                key = canonical_key(record.id)
+                collection[key] = record
+                bindings.append(SourceBinding(line=line.number, key=(section, key)))
+                return
             ValidationReport(diagnostics=tuple(validate_fields(record))).raise_for_errors()
             collection.add(record)
             bindings.append(SourceBinding(line=line.number, key=_row_key(section, record.id)))
@@ -211,14 +259,15 @@ class NetworkCodec:
                 raise ValueError("Empty relation record")
             collection = nodes if section in ("COORDINATES", "POLYGONS") else links
             try:
-                record = collection[values[0]]
+                identity = canonical_key(values[0]) if trusted else values[0]
+                record = collection[identity]
             except KeyError:
                 raise UnsupportedGeometry(f"Owner {values[0]!r} is absent or not yet structured") from None
-            key = _row_key(section, record.id)
+            key = (section, identity) if trusted else _row_key(section, record.id)
             if section == "XSECTIONS":
                 if not isinstance(record, (n.Conduit, n.Orifice, n.Weir)):
                     raise UnsupportedGeometry("Cross-sections are supported for conduits, orifices and weirs")
-                if not _trusted_active() and (record.section is not None):
+                if not trusted and record.section is not None:
                     raise ValueError("Duplicate cross-section")
                 if isinstance(record, (n.Orifice, n.Weir)):
                     section_value, ignored = parse_regulator_section(values[1:], self.cross_sections)
@@ -228,27 +277,29 @@ class NetworkCodec:
                             section=section, object_id=record.id, span=SourceSpan(source=document.source,
                                 line=line.number, column=1, end_column=len(line.content) + 1)))
                 else:
-                    section_value = self.cross_sections.parse(values[1:])
+                    section_value = parse_section(values[1:])
                 record = replace(record, section=section_value)
             elif section == "LOSSES":
                 if not isinstance(record, n.Conduit):
                     raise UnsupportedGeometry("Non-conduit LOSSES records remain source-owned")
-                if not _trusted_active() and (not 4 <= len(values) <= 6 or record.losses is not None):
+                if not trusted and (not 4 <= len(values) <= 6 or record.losses is not None):
                     raise ValueError("Invalid or duplicate conduit losses")
-                record = replace(record, losses=n.ConduitLosses(
-                    entry=finite_number(values[1]), exit=finite_number(values[2]), average=finite_number(values[3]),
-                    flap_gate=_boolean(values[4]) if len(values) > 4 else None,
-                    seepage=finite_number(values[5]) if len(values) > 5 else None))
+                record = replace(record, losses=_losses(values))
             else:
-                if len(values) < 3:
-                    raise ValueError("Coordinate record requires ID, X and Y")
-                point = Point(x=finite_number(values[1]), y=finite_number(values[2]))
+                point = _point(values)
                 if len(values) > 3:
                     issues.append(Diagnostic(code='geometry.ignored_columns', severity=Severity.WARNING,
                         message='GUI ignores trailing coordinate fields; normalization removes them',
                         section=section, object_id=record.id,
                         span=SourceSpan(source=document.source, line=line.number, column=1, end_column=len(line.content)+1)))
-                if section == "COORDINATES":
+                if trusted and section in ("VERTICES", "POLYGONS"):
+                    if section == "POLYGONS" and not isinstance(record, n.Storage):
+                        raise UnsupportedGeometry('Only storage nodes can own node polygons')
+                    groups = polygons if section == "POLYGONS" else vertices
+                    points = groups.setdefault(identity, [])
+                    key = (section, identity, str(len(points)))
+                    points.append(point)
+                elif section == "COORDINATES":
                     if record.position is not None:
                         issues.append(Diagnostic(code='geometry.repeated_assignment', severity=Severity.INFO,
                             message='Later node coordinates take effect', section=section, object_id=record.id,
@@ -262,6 +313,10 @@ class NetworkCodec:
                 else:
                     key = _row_key(section, record.id, len(record.vertices))
                     record = replace(record, vertices=(*record.vertices, point))
+            if trusted:
+                collection[identity] = record
+                bindings.append(SourceBinding(line=line.number, key=key))
+                return
             ValidationReport(diagnostics=tuple(validate_fields(record))).raise_for_errors()
             collection.replace(record.id, record)
             bindings.append(SourceBinding(line=line.number, key=key))
@@ -299,12 +354,20 @@ class NetworkCodec:
             if line.kind == "data":
                 if line.section in {"XSECTIONS", "LOSSES", "COORDINATES", "VERTICES"}:
                     accept(line, related)
-                elif (line.section == 'POLYGONS' and canonical_key(line.values[0]) in storage_names
-                      and canonical_key(line.values[0]) not in catchment_names):
+                elif line.section == 'POLYGONS' and canonical_key(line.values[0]) in storage_names:
                     accept(line, related)
-        records = tuple(RecordEntry(collection=spec.key, value=value)
-                        for spec in checkpointed(self.collections) for value in checkpointed(store.collection(spec.key).values()))
-        original_records = {Ref(collection=r.collection, key=r.value.id).canonical: r.value for r in checkpointed(records)}
+        # Freeze each point sequence once, after all other relation fields
+        # have been applied, including those in interleaved section blocks.
+        if trusted:
+            for key, points in checkpointed(vertices.items()):
+                links[key] = replace(links[key], vertices=tuple(points))
+            for key, points in checkpointed(polygons.items()):
+                nodes[key] = replace(nodes[key], polygon=tuple(points))
+        records = tuple(RecordEntry(collection=name, value=value)
+                        for name, collection in (("swmm:nodes", nodes), ("swmm:links", links))
+                        for value in checkpointed(collection.values()))
+        original_records = {} if trusted else {
+            Ref(collection=r.collection, key=r.value.id).canonical: r.value for r in checkpointed(records)}
         return DecodedFeature(value=FeatureData(records=records, bindings=tuple(bindings),
                                                **source_fields.finish(original_records)),
                               claimed_lines=frozenset(item.line for item in checkpointed(bindings)),

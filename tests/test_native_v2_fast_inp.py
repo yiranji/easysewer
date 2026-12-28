@@ -40,16 +40,19 @@ class NativeFastInputTests(unittest.TestCase):
             emitted = root / "exported.inp"
             fast.to_inp(emitted)
             fast = Model.from_inp(emitted)
+            lazy = Model.from_inp(emitted, lazy=True)
             checked = Model.from_inp(source, strict=True)
             self.assertIsNone(fast.document)
             self.assertEqual(tuple(fast.nodes.values()), tuple(checked.nodes.values()))
             self.assertEqual(tuple(fast.links.values()), tuple(checked.links.values()))
             self.assertEqual(tuple(fast.timeseries.values()), tuple(checked.timeseries.values()))
+            self.assertEqual(tuple(lazy.links.values()), tuple(fast.links.values()))
+            self.assertFalse(lazy.is_materialized)
 
             runner = Runner()
             results = [runner.run(value, config(root / label, backend="swmm:standard",
                 report_read=ReportReadOptions(encoding="cp1252"), keep_failed_artifacts=False))
-                for label, value in (("checked", checked), ("fast", fast))]
+                for label, value in (("checked", checked), ("fast", fast), ("lazy", lazy))]
             for result in results:
                 self.assertTrue(result.succeeded, repr(result.failure) + repr(result.diagnostics.errors))
                 self.assertTrue(result.native_completed)
@@ -59,13 +62,14 @@ class NativeFastInputTests(unittest.TestCase):
                 resource = result.snapshot.resources[0]
                 self.assertEqual(resource.original_path, str(data.resolve()))
                 self.assertEqual(resource.sha256, hashlib.sha256(data_bytes).hexdigest())
-            baseline, actual = results
-            self.assertEqual(actual.output.read_bytes(), baseline.output.read_bytes())
-            self.assertEqual(actual.engine_objects, baseline.engine_objects)
-            # Result contexts deliberately bind different model snapshots; the
-            # native values, including all recorded output periods, must match.
-            for field in ("runoff_percent", "flow_percent", "quality_percent", "raw_percentages"):
-                self.assertEqual(getattr(actual.mass_balance, field), getattr(baseline.mass_balance, field))
+            baseline, actual, deferred = results
+            for result in (actual, deferred):
+                self.assertEqual(result.output.read_bytes(), baseline.output.read_bytes())
+                self.assertEqual(result.engine_objects, baseline.engine_objects)
+                # Result contexts deliberately bind different model snapshots.
+                for field in ("runoff_percent", "flow_percent", "quality_percent", "raw_percentages"):
+                    self.assertEqual(getattr(result.mass_balance, field), getattr(baseline.mass_balance, field))
+            self.assertEqual(deferred.snapshot.model_json, actual.snapshot.model_json)
 
             restored = actual.snapshot.model()
             self.assertIsNone(restored.document)

@@ -181,6 +181,7 @@ class OptionsCodec:
 
     def decode(self, document, profile):
         values, bindings, issues = {}, [], []
+        trusted = _trusted_active()
         sources = FieldSources()
         sources.cover(_OWNER, *((item.field,) for item in checkpointed(OPTION_DEFINITIONS)))
         def uncertain_row(line):
@@ -213,7 +214,8 @@ class OptionsCodec:
                     candidate["ignore_routing"] = True
                 else:
                     candidate[definition.field] = value
-                ValidationReport(diagnostics=tuple(validate_fields(Options(**candidate)))).raise_for_errors()
+                if not trusted:
+                    ValidationReport(diagnostics=tuple(validate_fields(Options(**candidate)))).raise_for_errors()
                 if definition.field in values:
                     issues.append(Diagnostic(code="options.repeated_assignment", severity=Severity.INFO,
                                              message="Later assignment determines the effective option", section="OPTIONS",
@@ -224,6 +226,8 @@ class OptionsCodec:
                                              field=definition.field, section="OPTIONS", span=span))
                 values = candidate
                 bindings.append(SourceBinding(line=line.number, key=(definition.field,)))
+                if trusted:
+                    continue
                 if definition.field == 'flow_routing' and value == 'NONE':
                     declare(line, 'flow_routing', role='retained', contributes=False)
                     declare(line, 'ignore_routing', role='derived')
