@@ -6,8 +6,7 @@ import re
 
 from ...model import network as n
 from ...model._trusted import trusted_scope
-from ...model.identity import Ref, canonical_key
-from ...model.provenance import RecordOrigin
+from ...model.identity import canonical_key
 from ...model.store import RecordCollection
 from ...validation._cooperative import checkpointed
 from ._fast_read import (
@@ -28,6 +27,7 @@ _NETWORK = {
 }
 _SIMPLE_NETWORK = {'JUNCTIONS', 'OUTFALLS', 'CONDUITS', 'XSECTIONS',
                    'LOSSES', 'COORDINATES', 'VERTICES'}
+_CATCHMENTS = {'SUBCATCHMENTS', 'SUBAREAS', 'INFILTRATION', 'POLYGONS'}
 # Some codecs read context from sections owned by other features.
 _CONTEXT = {
     'swmm:hydrology': {'OPTIONS', 'STORAGE'},
@@ -43,8 +43,9 @@ class LazyInput:
         self.text, self.encoding, self.source = _read_text(path, encoding)
         self.context = InputContext(self.source, self.encoding)
         self.schema, self.profile = schema, profile
-        self.codecs = {spec.key: codec for _, codec in schema.bindings for spec in codec.collections}
-        self.specs = {spec.key: spec for _, codec in schema.bindings for spec in codec.collections}
+        bindings = schema.bindings
+        self.codecs = {spec.key: codec for _, codec in bindings for spec in codec.collections}
+        self.specs = {spec.key: spec for _, codec in bindings for spec in codec.collections}
         self.cross_sections = self.codecs['swmm:links'].cross_sections
         self.parse_section = lru_cache(maxsize=256)(self.cross_sections.parse)
         self.indexes = {}
@@ -57,8 +58,14 @@ class LazyInput:
         # already requested objects. Opaque rows need the complete document
         # for global anchors. Never reopen a potentially changed file.
         network = (self.names & NetworkCodec.descriptor.sections) - {'POLYGONS'}
-        if network and network <= _SIMPLE_NETWORK and not self.needs_anchors:
-            result = self._load_simple_network()
+        # GUI exports often include empty sections for every hydraulic variant.
+        if (network and not self.needs_anchors
+                and all(next(self.values(name), None) is None for name in network - _SIMPLE_NETWORK)):
+            try:
+                result = self._load_simple_network()
+            except (ValueError, KeyError, TypeError, IndexError, OverflowError):
+                # Use the general decoder for conversion errors and diagnostics.
+                result = None
             if result is not None:
                 return result
         store = self.schema.new_store()
@@ -67,30 +74,34 @@ class LazyInput:
         return store, context
 
     def _load_simple_network(self):
+        from ._bulk_network import load_network
         # POLYGONS belong to hydrology here (no STORAGE). Keep any preamble
         # so the standard decoder can detect unclaimed text anywhere.
-        text = self.text[:self.blocks[0][1]] + self._select(self.names - _SIMPLE_NETWORK)
+        remaining = self.names - _SIMPLE_NETWORK
+        bulk_catchments = 'SUBCATCHMENTS' in remaining and 'LID_USAGE' not in remaining
+        if bulk_catchments:
+            remaining -= _CATCHMENTS
+        series = None
+        if 'TIMESERIES' in remaining:
+            from .resources import _inline_clocks
+            with trusted_scope():
+                series = _inline_clocks(self.values('TIMESERIES'))
+            if series is not None:
+                remaining.remove('TIMESERIES')
+        text = self.text[:self.blocks[0][1]] + self._select(remaining)
         store = self.schema.new_store()
         context = _load(store, self.schema, self.profile, _Document(text, self.encoding, self.source))
         if context.passthrough:
             return None
+        if series is not None:
+            store._records['swmm:timeseries'] = series
         with trusted_scope():
-            origin = RecordOrigin(kind='untracked')
-            for namespace, parse, relations in (
-                ('swmm:nodes', self._node, ('COORDINATES',)),
-                ('swmm:links', self._link, ('XSECTIONS', 'LOSSES', 'VERTICES')),
-            ):
-                index = self.index(namespace)
-                # Orphan relations are opaque even in an otherwise simple file.
-                if self.needs_anchors or any(not self._groups(s).keys() <= index.keys() for s in relations):
+            if bulk_catchments:
+                from ._bulk_hydrology import load_catchments
+                if not load_catchments(self, store):
                     return None
-                cache = self.records[namespace]
-                for key, (_, row) in checkpointed(index.items()):
-                    record = cache[key] if key in cache else parse(key, row)
-                    if self.needs_anchors:
-                        return None
-                    store._records[namespace][key] = record
-                    store._origins[Ref(collection=namespace, key=key)] = origin
+            if not load_network(self, store):
+                return None
         store._changed()
         return store, context
 
@@ -133,6 +144,25 @@ class LazyInput:
 
     def _tokens(self, data):
         return _values(data, self.plain)
+
+    def values(self, section):
+        """Tokenize a complete section once, without building lookup indexes."""
+        for name, _, body, end in self.blocks:
+            if name == section:
+                yield from self.block_values(body, end)
+
+    def block_values(self, body, end):
+        text = self.text[body:end]
+        if self.plain and text.isascii() and '"' not in text:
+            for line in checkpointed(text.splitlines()):
+                if ';' in line:
+                    line = line.partition(';')[0]
+                if values := line.split():
+                    yield values
+        else:
+            for line in checkpointed(text.splitlines() if self.plain else _BREAK.split(text)):
+                if values := self._tokens(line.partition(';')[0]):
+                    yield values
 
     def _rows(self, sections):
         for section, _, body, end in self.blocks:

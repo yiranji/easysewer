@@ -43,6 +43,27 @@ def _series_time(token):
     return _decimal_hours_duration(token)
 
 
+def _inline_clocks(rows):
+    """Decode single elapsed clock/value rows, sharing times across series.
+
+    A calendar date changes subsequent rows of the same series. Leave the
+    entire section to the normal decoder if it needs that state or FILE IO.
+    """
+    groups, times = {}, {}
+    for row in rows:
+        if len(row) != 3 or ':' not in row[1]:
+            return None
+        name, clock, value = row
+        key = canonical_key(name)
+        if key not in groups:
+            groups[key] = (name, [])
+        if clock not in times:
+            times[clock] = _series_time(clock)[0]
+        groups[key][1].append(SeriesPoint(time=times[clock], value=float(value)))
+    return {key: InlineTimeSeries(id=name, points=tuple(points))
+            for key, (name, points) in checkpointed(groups.items())}
+
+
 def _time_text(value):
     if value.microseconds or value < timedelta() or value.total_seconds() > 2_147_483_647:
         return decimal_clock_hours(value)

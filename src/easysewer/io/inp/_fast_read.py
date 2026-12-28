@@ -10,8 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ...model._trusted import trusted_scope
-from ...model.identity import Ref, canonical_key
-from ...model.provenance import RecordOrigin
+from ...model.identity import canonical_key
 from ...model.store import OpaqueConstraint
 from ...validation import ValidationReport
 from ...validation._cooperative import checkpointed
@@ -221,7 +220,6 @@ def _load(store, schema, profile, document):
     with trusted_scope():
         claimed, outputs, available = set(), [], set()
         sections = {section.name for section in document.sections}
-        origin = RecordOrigin(kind='untracked')
         for descriptor, codec in checkpointed(schema.bindings):
             if (profile.key not in descriptor.profiles
                     or any(dependency not in available for dependency in descriptor.requires)):
@@ -240,7 +238,6 @@ def _load(store, schema, profile, document):
                 spec = store._specs[item.collection]
                 key = canonical_key(spec.key_of(item.value))
                 store._records[item.collection][key] = item.value
-                store._origins[Ref(collection=item.collection, key=key)] = origin
         store._changed()
         opaque = [line for line in checkpointed(document.lines)
                   if line.kind in ('data', 'raw', 'invalid_header')

@@ -58,7 +58,8 @@ def default_test_names(*, pure=False, profile='all', platform=None):
     names = ['test_public_api_v2', 'test_edit_workflow_v2', 'test_scenario_v2',
              'test_project_v2', 'test_json_v2', 'test_runner_v2', 'test_output_v2', 'test_report_v2',
              'test_fast_inp', 'test_trusted_inp_scope', 'test_fast_inp_context',
-             'test_fast_inp_lexing', 'test_fast_inp_network', 'test_lazy_inp']
+             'test_fast_inp_lexing', 'test_fast_inp_network', 'test_lazy_inp',
+             'test_bulk_inp', 'test_bulk_hydrology', 'test_sparse_origins']
     if profile != 'pure':
         names += ['test_native_platform_diagnostics', 'test_native_runtime_registry', 'test_doctor',
                   'test_native_path_aliases', 'test_backend_identity_v2',

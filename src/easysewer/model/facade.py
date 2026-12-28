@@ -471,16 +471,17 @@ class Model:
         """
         from ..io.inp import InpDocument
         from ..io.inp.network import default_schema
-        if lazy:
-            from ..schema import EPA_SWMM_5_2_4
+        from ..schema import EPA_SWMM_5_2_4
+        standard = not strict and schema is None and (profile is None or profile == EPA_SWMM_5_2_4)
+        if lazy and not standard:
+            raise ValueError("lazy=True requires strict=False and the default schema and profile")
+        if standard:
             from ..io.inp._lazy import LazyInput
-            if strict or schema is not None or (profile is not None and profile != EPA_SWMM_5_2_4):
-                raise ValueError("lazy=True requires strict=False and the default schema and profile")
             result = cls(profile=profile)
             result._lazy_inp = LazyInput(path, encoding, result._schema, result.profile)
             result._input_context = result._lazy_inp.context
             result._trusted_input = True
-            return result
+            return result if lazy else result.materialize()
         if schema is not None:
             builtin_types = {type(codec) for _, codec in default_schema().bindings}
             custom_codecs = any(type(codec) not in builtin_types for _, codec in schema.bindings)
